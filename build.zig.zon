@@ -1,0 +1,11 @@
+.{
+    .name = .zig_compile_commands,
+    .version = "0.1.0",
+    .fingerprint = 0xa55d894f3d062caf,
+    .minimum_zig_version = "0.14.1",
+    .paths = .{
+        "build.zig",
+        "compile_commands.zig",
+        "build.zig.zon",
+    },
+}
