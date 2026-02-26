@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const zig_version = builtin.zig_version;
+pub const ArrayList = if (zig_version.major == 0 and zig_version.minor == 14) std.ArrayList else std.array_list.Managed;
 
 // here's the static memory!!!!
 var compile_steps: ?[]*std.Build.Step.Compile = null;
@@ -33,32 +36,46 @@ pub fn createStep(b: *std.Build, name: []const u8, targets: []*std.Build.Step.Co
     const cdb_step = b.step(name, "Create compile_commands.json");
     cdb_step.dependOn(step);
 
+    // make the generation of compile_commands.json depend on the generation of
+    // all header files for libraries linked to the target, so that it can know
+    // the absolute path to the generated directory
+    for (targets) |target| {
+        for (target.root_module.link_objects.items) |link_object| {
+            switch (link_object) {
+                .other_step => |other_step| {
+                    step.dependOn(other_step.getEmittedIncludeTree().generated.file.step);
+                },
+                else => {},
+            }
+        }
+
+        // paranoia: propagate all dependencies from targets to the step, but
+        // not the building of the targets themselves. this is just here to
+        // hopefully catch the possibility that there are some config headers
+        // or something that need to be generated
+        for (target.step.dependencies.items) |dependency| {
+            step.dependOn(dependency);
+        }
+    }
+
     return step;
 }
 
-fn extractIncludeDirsFromCompileStepInner(b: *std.Build, step: *std.Build.Step.Compile, lazy_path_output: *std.ArrayList(std.Build.LazyPath)) void {
+fn extractIncludeDirsFromCompileStepInner(b: *std.Build, step: *std.Build.Step.Compile, lazy_path_output: *ArrayList(std.Build.LazyPath)) void {
     for (step.root_module.include_dirs.items) |include_dir| {
         switch (include_dir) {
             .other_step => |other_step| {
-                // if we are including another step, that step probably installs
-                // some headers. look through all of those and get their dirs.
-                for (other_step.installed_headers.items) |header_step| {
-                    // NOTE: this may be either a path to a file or a path to a directory of files to include.
-                    // if the directory has exclude patterns set, we will ignore those.
-                    // TODO: switch this to include the output directory instead of the source directory, so
-                    // that include / exclude patterns are respected
-                    lazy_path_output.append(header_step.getSource()) catch @panic("OOM");
-                }
+                lazy_path_output.append(other_step.getEmittedIncludeTree()) catch @panic("OOM");
                 // recurse- this step may have included child dependencies
-                var local_lazy_path_output = std.ArrayList(std.Build.LazyPath).init(b.allocator);
+                var local_lazy_path_output = ArrayList(std.Build.LazyPath).init(b.allocator);
                 defer local_lazy_path_output.deinit();
                 extractIncludeDirsFromCompileStepInner(b, other_step, &local_lazy_path_output);
                 lazy_path_output.appendSlice(local_lazy_path_output.items) catch @panic("OOM");
             },
-            .path => |path| lazy_path_output.append(path) catch @panic("OOM"),
+            .path => |path| {
+                lazy_path_output.append(path) catch @panic("OOM");
+            },
             .path_system => |path| lazy_path_output.append(path) catch @panic("OOM"),
-            // TODO: support this
-            .config_header_step => {},
             // TODO: test these...
             .framework_path => |path| {
                 std.log.warn("Found framework include path- compile commands generation for this is untested.", .{});
@@ -72,6 +89,11 @@ fn extractIncludeDirsFromCompileStepInner(b: *std.Build, step: *std.Build.Step.C
                 std.log.warn("Found path_after- compile commands generation for this is untested.", .{});
                 lazy_path_output.append(path) catch @panic("OOM");
             },
+            else => {
+                // TODO: support these:
+                // .config_header_step
+                // .embed_path
+            },
         }
     }
 }
@@ -80,13 +102,13 @@ fn extractIncludeDirsFromCompileStepInner(b: *std.Build, step: *std.Build.Step.C
 /// well as other compile steps. This loops until all the include directories
 /// necessary for good intellisense on the files compile by this step are found.
 pub fn extractIncludeDirsFromCompileStep(b: *std.Build, step: *std.Build.Step.Compile) []const []const u8 {
-    var dirs = std.ArrayList(std.Build.LazyPath).init(b.allocator);
+    var dirs = ArrayList(std.Build.LazyPath).init(b.allocator);
     defer dirs.deinit();
 
     // populates dirs
     extractIncludeDirsFromCompileStepInner(b, step, &dirs);
 
-    var dirs_as_strings = std.ArrayList([]const u8).init(b.allocator);
+    var dirs_as_strings = ArrayList([]const u8).init(b.allocator);
     defer dirs_as_strings.deinit();
 
     // resolve lazy paths all at once
@@ -101,7 +123,7 @@ pub fn extractIncludeDirsFromCompileStep(b: *std.Build, step: *std.Build.Step.Co
 /// Otherwise, it makes the relative path to the source file absolute by
 /// appending it to the builder passed in to this function.
 fn makeCSourcePathsAbsolute(b: *std.Build, c_sources: CSourceFiles) AbsoluteCSourceFiles {
-    var cpaths = std.ArrayList([]const u8).init(b.allocator);
+    var cpaths = ArrayList([]const u8).init(b.allocator);
     defer cpaths.deinit();
 
     for (c_sources.files) |file| {
@@ -122,11 +144,11 @@ fn makeCSourcePathsAbsolute(b: *std.Build, c_sources: CSourceFiles) AbsoluteCSou
 // array are allocated with the allocator, some are not.
 fn getCSources(b: *std.Build, steps: []const *std.Build.Step.Compile) []*AbsoluteCSourceFiles {
     var allocator = b.allocator;
-    var res = std.ArrayList(*AbsoluteCSourceFiles).init(allocator);
+    var res = ArrayList(*AbsoluteCSourceFiles).init(allocator);
 
     // move the compile steps into a mutable dynamic array, so we can add
     // any child steps
-    var compile_steps_list = std.ArrayList(*std.Build.Step.Compile).init(b.allocator);
+    var compile_steps_list = ArrayList(*std.Build.Step.Compile).init(b.allocator);
     compile_steps_list.appendSlice(steps) catch @panic("OOM");
 
     var index: u32 = 0;
@@ -135,7 +157,7 @@ fn getCSources(b: *std.Build, steps: []const *std.Build.Step.Compile) []*Absolut
     while (index < compile_steps_list.items.len) {
         const step = compile_steps_list.items[index];
 
-        var shared_flags = std.ArrayList([]const u8).init(allocator);
+        var shared_flags = ArrayList([]const u8).init(allocator);
         defer shared_flags.deinit();
 
         // catch all the system libraries being linked, make flags out of them
@@ -183,7 +205,7 @@ fn getCSources(b: *std.Build, steps: []const *std.Build.Step.Compile) []*Absolut
 
                     const abs_source_file = allocator.create(AbsoluteCSourceFiles) catch @panic("Allocation failure, probably OOM");
 
-                    var flags = std.ArrayList([]const u8).init(allocator);
+                    var flags = ArrayList([]const u8).init(allocator);
                     flags.appendSlice(link_object.c_source_file.flags) catch @panic("OOM");
                     flags.appendSlice(shared_flags.items) catch @panic("OOM");
 
@@ -201,7 +223,7 @@ fn getCSources(b: *std.Build, steps: []const *std.Build.Step.Compile) []*Absolut
                 },
                 .c_source_files => {
                     var source_files = link_object.c_source_files;
-                    var flags = std.ArrayList([]const u8).init(allocator);
+                    var flags = ArrayList([]const u8).init(allocator);
                     flags.appendSlice(source_files.flags) catch @panic("OOM");
                     flags.appendSlice(shared_flags.items) catch @panic("OOM");
                     source_files.flags = flags.toOwnedSlice() catch @panic("OOM");
@@ -230,7 +252,7 @@ fn makeCdb(step: *std.Build.Step, make_options: std.Build.Step.MakeOptions) anye
     // location of the built .o object file to clangd
     const global_cache_root = b.graph.global_cache_root.path orelse b.cache_root.path orelse (try std.fs.cwd().realpathAlloc(allocator, "."));
 
-    var compile_commands = std.ArrayList(CompileCommandEntry).init(allocator);
+    var compile_commands = ArrayList(CompileCommandEntry).init(allocator);
     defer compile_commands.deinit();
 
     // initialize file and struct containing its future contents
@@ -248,7 +270,7 @@ fn makeCdb(step: *std.Build.Step, make_options: std.Build.Step.MakeOptions) anye
             // NOTE: this is not accurate- not actually generating the hashed subdirectory names
             const output_str = b.fmt("{s}.o", .{b.pathJoin(&.{ global_cache_root, std.fs.path.basename(c_file) })});
 
-            var arguments = std.ArrayList([]const u8).init(allocator);
+            var arguments = ArrayList([]const u8).init(allocator);
             // pretend this is clang compiling
             arguments.appendSlice(&.{ "clang", c_file, "-o", output_str }) catch @panic("OOM");
             arguments.appendSlice(flags) catch @panic("OOM");
@@ -278,12 +300,26 @@ fn makeCdb(step: *std.Build.Step, make_options: std.Build.Step.MakeOptions) anye
 }
 
 fn writeCompileCommands(file: *std.fs.File, compile_commands: []CompileCommandEntry) !void {
-    const options = std.json.StringifyOptions{
-        .whitespace = .indent_tab,
-        .emit_null_optional_fields = false,
-    };
+    if (zig_version.major == 0 and zig_version.minor == 14) {
+        const options = std.json.StringifyOptions{
+            .whitespace = .indent_tab,
+            .emit_null_optional_fields = false,
+        };
 
-    try std.json.stringify(compile_commands, options, file.*.writer());
+        try std.json.stringify(compile_commands, options, file.*.writer());
+    } else {
+        var buf: [std.json.default_buffer_size]u8 = undefined;
+        var writer = file.*.writer(&buf);
+        var stringify = std.json.Stringify{
+            .writer = &writer.interface,
+            .options = .{
+                .whitespace = .indent_tab,
+                .emit_null_optional_fields = false,
+            },
+        };
+        try stringify.write(compile_commands);
+        try writer.interface.flush();
+    }
 }
 
 fn dirToString(dir: std.fs.Dir, allocator: std.mem.Allocator) ![]const u8 {
